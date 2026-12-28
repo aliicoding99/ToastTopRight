@@ -1,0 +1,328 @@
+# Standalone workflow. Put this file in .github/workflows/ in a GitHub repository.
+# It generates the Rust source on the runner and builds an unsigned native x64 EXE.
+name: Build ToastTopRight (Rust)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Set up Rust x64 MSVC
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Rust setup failed' }
+          rustc +stable --version
+          if ($LASTEXITCODE -ne 0) { throw 'Rust compiler unavailable' }
+
+      - name: Generate dependency-free Rust source
+        run: |
+          New-Item -ItemType Directory -Force -Path src, dist | Out-Null
+          @'
+          #![cfg_attr(not(test), windows_subsystem = "windows")]
+          
+          // ToastTopRight: moves only the native English Windows toast host.
+          // Windows 10 21H2 target; no polling, DLL injection, services, or crates.
+          use std::ffi::c_void;
+          use std::mem::{size_of, zeroed};
+          use std::ptr::null;
+          use std::sync::atomic::{AtomicBool, Ordering};
+          
+          type Hwnd = isize;
+          type Handle = isize;
+          type Hook = isize;
+          type WinEventProc = unsafe extern "system" fn(Hook, u32, Hwnd, i32, i32, u32, u32);
+          
+          #[repr(C)]
+          #[derive(Clone, Copy, Debug)]
+          struct Rect {
+              left: i32,
+              top: i32,
+              right: i32,
+              bottom: i32,
+          }
+          
+          #[repr(C)]
+          struct MonitorInfo {
+              size: u32,
+              monitor: Rect,
+              work: Rect,
+              flags: u32,
+          }
+          
+          #[repr(C)]
+          struct Point {
+              x: i32,
+              y: i32,
+          }
+          
+          #[repr(C)]
+          struct Msg {
+              hwnd: Hwnd,
+              message: u32,
+              wparam: usize,
+              lparam: isize,
+              time: u32,
+              point: Point,
+              private: u32,
+          }
+          
+          #[link(name = "user32")]
+          extern "system" {
+              fn SetWinEventHook(min: u32, max: u32, module: Handle,
+                  callback: Option<WinEventProc>, process: u32, thread: u32,
+                  flags: u32) -> Hook;
+              fn UnhookWinEvent(hook: Hook) -> i32;
+              fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+              fn TranslateMessage(msg: *const Msg) -> i32;
+              fn DispatchMessageW(msg: *const Msg) -> isize;
+              fn GetClassNameW(hwnd: Hwnd, buffer: *mut u16, len: i32) -> i32;
+              fn GetWindowTextW(hwnd: Hwnd, buffer: *mut u16, len: i32) -> i32;
+              fn FindWindowW(class: *const u16, title: *const u16) -> Hwnd;
+              fn IsWindowVisible(hwnd: Hwnd) -> i32;
+              fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd;
+              fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+              fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Handle;
+              fn GetMonitorInfoW(monitor: Handle, info: *mut MonitorInfo) -> i32;
+              fn SetWindowPos(hwnd: Hwnd, insert_after: Hwnd, x: i32, y: i32,
+                  cx: i32, cy: i32, flags: u32) -> i32;
+              fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+              fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16,
+                  flags: u32) -> i32;
+          }
+          
+          #[link(name = "kernel32")]
+          extern "system" {
+              fn CreateMutexW(attributes: *const c_void, owner: i32,
+                  name: *const u16) -> Handle;
+              fn CloseHandle(handle: Handle) -> i32;
+              fn GetLastError() -> u32;
+          }
+          
+          #[link(name = "dwmapi")]
+          extern "system" {
+              fn DwmGetWindowAttribute(hwnd: Hwnd, attribute: u32, value: *mut c_void,
+                  size: u32) -> i32;
+          }
+          
+          const TOAST_CLASS: &str = "Windows.UI.Core.CoreWindow";
+          const TOAST_TITLE: &str = "New notification";
+          const INSTANCE: &str = "Local\\ToastTopRight.Rust.1";
+          const ERROR_ALREADY_EXISTS: u32 = 183;
+          const EVENT_CREATE: u32 = 0x8000;
+          const EVENT_SHOW: u32 = 0x8002;
+          const EVENT_LOCATIONCHANGE: u32 = 0x800B;
+          const EVENT_NAMECHANGE: u32 = 0x800C;
+          const EVENT_UNCLOAKED: u32 = 0x8018;
+          const OBJID_WINDOW: i32 = 0;
+          const OBJID_CLIENT: i32 = -4;
+          const WINEVENT_OUTOFCONTEXT: u32 = 0;
+          const WINEVENT_SKIPOWNPROCESS: u32 = 2;
+          const GA_ROOT: u32 = 2;
+          const MONITOR_DEFAULTTONEAREST: u32 = 2;
+          const DWMWA_CLOAKED: u32 = 14;
+          const SWP_NOSIZE: u32 = 0x0001;
+          const SWP_NOZORDER: u32 = 0x0004;
+          const SWP_NOACTIVATE: u32 = 0x0010;
+          const SWP_NOOWNERZORDER: u32 = 0x0200;
+          const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
+          const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+          // Offsets from the monitor work area, in physical pixels.
+          // 0 avoids clipping the native toast host. It may include its own padding.
+          const TOP_OFFSET: i32 = 0;
+          const RIGHT_OFFSET: i32 = 0;
+          
+          static IN_CALLBACK: AtomicBool = AtomicBool::new(false);
+          
+          fn wide(s: &str) -> Vec<u16> {
+              s.encode_utf16().chain(Some(0)).collect()
+          }
+          
+          fn matches_text(buffer: &[u16], count: i32, expected: &str) -> bool {
+              count > 0 && (count as usize) < buffer.len()
+                  && buffer[..count as usize].iter().copied().eq(expected.encode_utf16())
+          }
+          
+          fn top_right(work: Rect, window: Rect) -> Option<(i32, i32)> {
+              let width = window.right.checked_sub(window.left)?;
+              let height = window.bottom.checked_sub(window.top)?;
+              if width <= 0 || height <= 0 || work.right <= work.left || work.bottom <= work.top {
+                  return None;
+              }
+              if width > work.right.checked_sub(work.left)? || height > work.bottom.checked_sub(work.top)? {
+                  return None;
+              }
+              let x = work.right.checked_sub(width)?.checked_sub(RIGHT_OFFSET)?
+                  .max(work.left);
+              let y = work.top.checked_add(TOP_OFFSET)?;
+              Some((x, y))
+          }
+          
+          unsafe fn move_toast(hwnd: Hwnd) {
+              if hwnd == 0 { return; }
+              // Match the native toast window precisely, not other CoreWindow hosts.
+              let mut name = [0u16; 128];
+              let len = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
+              if !matches_text(&name, len, TOAST_CLASS) { return; }
+              let len = GetWindowTextW(hwnd, name.as_mut_ptr(), name.len() as i32);
+              if !matches_text(&name, len, TOAST_TITLE) { return; }
+              if GetAncestor(hwnd, GA_ROOT) != hwnd || IsWindowVisible(hwnd) == 0 { return; }
+          
+              // Do not resurrect or reveal hidden/cloaked notifications.
+              let mut cloaked: u32 = 0;
+              let result = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED,
+                  (&mut cloaked as *mut u32).cast(), size_of::<u32>() as u32);
+              if result >= 0 && cloaked != 0 { return; }
+          
+              let mut rect: Rect = zeroed();
+              if GetWindowRect(hwnd, &mut rect) == 0 { return; }
+              let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+              if monitor == 0 { return; }
+              let mut info: MonitorInfo = zeroed();
+              info.size = size_of::<MonitorInfo>() as u32;
+              if GetMonitorInfoW(monitor, &mut info) == 0 { return; }
+              let Some((x, y)) = top_right(info.work, rect) else { return; };
+          
+              // Location events can also be generated by this move. Ignore
+              // the resulting callback if the window is already in position.
+              if rect.left == x && rect.top == y { return; }
+              // Preserve size, visibility, focus, z-order and monitor.
+              SetWindowPos(hwnd, 0, x, y, 0, 0,
+                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                  SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+          }
+          
+          unsafe extern "system" fn event_callback(
+              _hook: Hook, event: u32, hwnd: Hwnd, object: i32, child: i32,
+              _thread: u32, _time: u32,
+          ) {
+              // Fast rejection of unrelated accessibility events and child controls.
+              if hwnd == 0 || child != 0 { return; }
+              if object != OBJID_WINDOW &&
+                  !(object == OBJID_CLIENT && event != EVENT_LOCATIONCHANGE) { return; }
+              if IN_CALLBACK.swap(true, Ordering::Acquire) { return; }
+              move_toast(hwnd);
+              IN_CALLBACK.store(false, Ordering::Release);
+          }
+          
+          unsafe fn show_error(message: &str) {
+              MessageBoxW(0, wide(message).as_ptr(), wide("ToastTopRight").as_ptr(), 0x10);
+          }
+          
+          fn main() {
+              unsafe {
+                  // No elevation is requested. Coordinates use the monitor's DPI.
+                  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                  let instance = CreateMutexW(null(), 0, wide(INSTANCE).as_ptr());
+                  let mutex_error = GetLastError();
+                  if instance == 0 {
+                      show_error("Could not start the notification utility.");
+                      return;
+                  }
+                  if mutex_error == ERROR_ALREADY_EXISTS {
+                      CloseHandle(instance);
+                      return;
+                  }
+          
+                  // Subscribe separately to five window events. No periodic timer.
+                  // OUTOFCONTEXT keeps the callback in this EXE, without injection.
+                  let events = [EVENT_CREATE, EVENT_SHOW, EVENT_LOCATIONCHANGE,
+                      EVENT_NAMECHANGE, EVENT_UNCLOAKED];
+                  let mut hooks: [Hook; 5] = [0; 5];
+                  for (index, event) in events.into_iter().enumerate() {
+                      hooks[index] = SetWinEventHook(event, event, 0, Some(event_callback),
+                          0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                      if hooks[index] == 0 {
+                          for hook in hooks.into_iter().filter(|&h| h != 0) {
+                              UnhookWinEvent(hook);
+                          }
+                          CloseHandle(instance);
+                          show_error("Could not register the Windows notification event hooks.");
+                          return;
+                      }
+                  }
+          
+                  // One initial lookup handles a toast already open at launch.
+                  let existing = FindWindowW(wide(TOAST_CLASS).as_ptr(), wide(TOAST_TITLE).as_ptr());
+                  move_toast(existing);
+          
+                  // GetMessageW blocks when idle. This loop does not poll.
+                  let mut msg: Msg = zeroed();
+                  loop {
+                      let status = GetMessageW(&mut msg, 0, 0, 0);
+                      if status <= 0 { break; }
+                      TranslateMessage(&msg);
+                      DispatchMessageW(&msg);
+                  }
+                  for hook in hooks { UnhookWinEvent(hook); }
+                  CloseHandle(instance);
+              }
+          }
+          
+          #[cfg(test)]
+          mod tests {
+              use super::*;
+              fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+                  Rect { left, top, right, bottom }
+              }
+              #[test]
+              fn positions_on_work_area() {
+                  assert_eq!(top_right(rect(0, 0, 1920, 1040), rect(1500, 900, 1900, 1020)),
+                      Some((1520, 0)));
+              }
+              #[test]
+              fn supports_negative_monitor_coordinates_and_top_taskbar() {
+                  assert_eq!(top_right(rect(-1920, 40, 0, 1080), rect(-520, 900, -120, 1020)),
+                      Some((-400, 40)));
+              }
+              #[test]
+              fn rejects_invalid_geometry() {
+                  assert_eq!(top_right(rect(0, 0, 1920, 1080), rect(1, 0, 1, 1)), None);
+                  assert_eq!(top_right(rect(0, 0, 100, 100), rect(0, 0, 200, 20)), None);
+              }
+          }
+          '@ | Set-Content -LiteralPath src/main.rs -Encoding utf8
+
+      - name: Compile and run geometry tests
+        run: |
+          rustc +stable --edition=2021 --target x86_64-pc-windows-msvc --test src/main.rs -o geometry-tests.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Test compilation failed' }
+          & .\geometry-tests.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+
+      - name: Compile optimized portable EXE
+        run: |
+          rustc +stable --edition=2021 --target x86_64-pc-windows-msvc -C opt-level=z -C lto=fat -C codegen-units=1 -C panic=abort -C debuginfo=0 -C strip=symbols -C target-feature=+crt-static src/main.rs -o dist/ToastTopRight.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Release compilation failed' }
+
+      - name: Verify Windows x64 executable and report size
+        run: |
+          $file = Get-Item -LiteralPath dist/ToastTopRight.exe
+          $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ($bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a -or
+              [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+              [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664 -or
+              [BitConverter]::ToUInt16($bytes, $pe + 24 + 68) -ne 2) {
+              throw 'Expected a native x64 Windows GUI executable'
+          }
+          Write-Host ("EXE size: {0:N0} bytes" -f $file.Length)
+          Get-FileHash -Algorithm SHA256 $file.FullName | Format-List
+
+      - name: Upload portable EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: ToastTopRight-Windows-x64
+          path: dist/ToastTopRight.exe
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 30
