@@ -4,6 +4,12 @@ name: Build ToastTopRight (Rust)
 
 on:
   workflow_dispatch:
+    inputs:
+      top_offset:
+        description: 'Vertical offset (physical pixels; negative moves toast up)'
+        required: false
+        type: number
+        default: -54
 
 permissions:
   contents: read
@@ -25,13 +31,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Rust compiler unavailable' }
 
       - name: Generate dependency-free Rust source
+        env:
+          TOAST_TOP_OFFSET: ${{ inputs.top_offset }}
         run: |
           New-Item -ItemType Directory -Force -Path src, dist | Out-Null
-          @'
+          $offset = -54
+          if ($env:TOAST_TOP_OFFSET) {
+              if (-not [int]::TryParse($env:TOAST_TOP_OFFSET, [ref]$offset)) {
+                  throw 'Top offset must be an integer'
+              }
+          }
+          if ($offset -lt -100 -or $offset -gt 100) { throw 'Top offset must be between -100 and 100' }
+          $source = @'
           #![cfg_attr(not(test), windows_subsystem = "windows")]
           
           // ToastTopRight: moves only the native English Windows toast host.
           // Windows 10 21H2 target; no polling, DLL injection, services, or crates.
+          // v2: position the host before visibility when possible; correct it immediately on show.
           use std::ffi::c_void;
           use std::mem::{size_of, zeroed};
           use std::ptr::null;
@@ -88,7 +104,6 @@ jobs:
               fn GetClassNameW(hwnd: Hwnd, buffer: *mut u16, len: i32) -> i32;
               fn GetWindowTextW(hwnd: Hwnd, buffer: *mut u16, len: i32) -> i32;
               fn FindWindowW(class: *const u16, title: *const u16) -> Hwnd;
-              fn IsWindowVisible(hwnd: Hwnd) -> i32;
               fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd;
               fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
               fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Handle;
@@ -108,37 +123,36 @@ jobs:
               fn GetLastError() -> u32;
           }
           
-          #[link(name = "dwmapi")]
-          extern "system" {
-              fn DwmGetWindowAttribute(hwnd: Hwnd, attribute: u32, value: *mut c_void,
-                  size: u32) -> i32;
-          }
-          
           const TOAST_CLASS: &str = "Windows.UI.Core.CoreWindow";
           const TOAST_TITLE: &str = "New notification";
           const INSTANCE: &str = "Local\\ToastTopRight.Rust.1";
           const ERROR_ALREADY_EXISTS: u32 = 183;
+          const EVENT_SYSTEM_ALERT: u32 = 0x0002;
           const EVENT_CREATE: u32 = 0x8000;
           const EVENT_SHOW: u32 = 0x8002;
+          const EVENT_HIDE: u32 = 0x8003;
           const EVENT_LOCATIONCHANGE: u32 = 0x800B;
           const EVENT_NAMECHANGE: u32 = 0x800C;
+          const EVENT_CLOAKED: u32 = 0x8017;
           const EVENT_UNCLOAKED: u32 = 0x8018;
+          const EVENT_LIVEREGIONCHANGED: u32 = 0x8019;
           const OBJID_WINDOW: i32 = 0;
           const OBJID_CLIENT: i32 = -4;
           const WINEVENT_OUTOFCONTEXT: u32 = 0;
           const WINEVENT_SKIPOWNPROCESS: u32 = 2;
           const GA_ROOT: u32 = 2;
           const MONITOR_DEFAULTTONEAREST: u32 = 2;
-          const DWMWA_CLOAKED: u32 = 14;
           const SWP_NOSIZE: u32 = 0x0001;
           const SWP_NOZORDER: u32 = 0x0004;
           const SWP_NOACTIVATE: u32 = 0x0010;
           const SWP_NOOWNERZORDER: u32 = 0x0200;
-          const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
+          const SWP_NOSENDCHANGING: u32 = 0x0400;
           const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
           // Offsets from the monitor work area, in physical pixels.
-          // 0 avoids clipping the native toast host. It may include its own padding.
-          const TOP_OFFSET: i32 = 0;
+          // The toast host has invisible top padding. On the supplied 1920x1080
+          // recording it was about 70 px; -54 should leave a ~16 px visible gap.
+          // The workflow's top_offset input can independently fine-tune this.
+          const TOP_OFFSET: i32 = -54;
           const RIGHT_OFFSET: i32 = 0;
           
           static IN_CALLBACK: AtomicBool = AtomicBool::new(false);
@@ -152,7 +166,7 @@ jobs:
                   && buffer[..count as usize].iter().copied().eq(expected.encode_utf16())
           }
           
-          fn top_right(work: Rect, window: Rect) -> Option<(i32, i32)> {
+          fn top_right(work: Rect, window: Rect, top_offset: i32) -> Option<(i32, i32)> {
               let width = window.right.checked_sub(window.left)?;
               let height = window.bottom.checked_sub(window.top)?;
               if width <= 0 || height <= 0 || work.right <= work.left || work.bottom <= work.top {
@@ -163,7 +177,7 @@ jobs:
               }
               let x = work.right.checked_sub(width)?.checked_sub(RIGHT_OFFSET)?
                   .max(work.left);
-              let y = work.top.checked_add(TOP_OFFSET)?;
+              let y = work.top.checked_add(top_offset)?;
               Some((x, y))
           }
           
@@ -175,13 +189,11 @@ jobs:
               if !matches_text(&name, len, TOAST_CLASS) { return; }
               let len = GetWindowTextW(hwnd, name.as_mut_ptr(), name.len() as i32);
               if !matches_text(&name, len, TOAST_TITLE) { return; }
-              if GetAncestor(hwnd, GA_ROOT) != hwnd || IsWindowVisible(hwnd) == 0 { return; }
+              if GetAncestor(hwnd, GA_ROOT) != hwnd { return; }
           
-              // Do not resurrect or reveal hidden/cloaked notifications.
-              let mut cloaked: u32 = 0;
-              let result = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED,
-                  (&mut cloaked as *mut u32).cast(), size_of::<u32>() as u32);
-              if result >= 0 && cloaked != 0 { return; }
+              // Pre-position the toast host even while hidden or cloaked. This gives
+              // the shell a chance to start its animation at the top instead of the
+              // bottom. No visibility flags are ever sent, so this cannot show it.
           
               let mut rect: Rect = zeroed();
               if GetWindowRect(hwnd, &mut rect) == 0 { return; }
@@ -190,27 +202,40 @@ jobs:
               let mut info: MonitorInfo = zeroed();
               info.size = size_of::<MonitorInfo>() as u32;
               if GetMonitorInfoW(monitor, &mut info) == 0 { return; }
-              let Some((x, y)) = top_right(info.work, rect) else { return; };
+              let Some((x, y)) = top_right(info.work, rect, TOP_OFFSET) else { return; };
           
               // Location events can also be generated by this move. Ignore
               // the resulting callback if the window is already in position.
               if rect.left == x && rect.top == y { return; }
-              // Preserve size, visibility, focus, z-order and monitor.
+              // Move synchronously instead of queueing an async request behind the
+              // shell's show animation. Do not change visibility, size, focus or z-order.
               SetWindowPos(hwnd, 0, x, y, 0, 0,
                   SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
-                  SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+                  SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
           }
           
           unsafe extern "system" fn event_callback(
               _hook: Hook, event: u32, hwnd: Hwnd, object: i32, child: i32,
               _thread: u32, _time: u32,
           ) {
-              // Fast rejection of unrelated accessibility events and child controls.
-              if hwnd == 0 || child != 0 { return; }
-              if object != OBJID_WINDOW &&
-                  !(object == OBJID_CLIENT && event != EVENT_LOCATIONCHANGE) { return; }
-              if IN_CALLBACK.swap(true, Ordering::Acquire) { return; }
-              move_toast(hwnd);
+              // Window lifecycle events can reach us before a toast is visible.
+              // A live-region notification content change may originate from a child;
+              // in that case resolve the top-level host and match its exact identity.
+              let target = if event == EVENT_LIVEREGIONCHANGED || event == EVENT_SYSTEM_ALERT {
+                  if hwnd == 0 {
+                      if event != EVENT_SYSTEM_ALERT { return; }
+                      FindWindowW(wide(TOAST_CLASS).as_ptr(), wide(TOAST_TITLE).as_ptr())
+                  } else {
+                      GetAncestor(hwnd, GA_ROOT)
+                  }
+              } else {
+                  if hwnd == 0 || child != 0 { return; }
+                  if object != OBJID_WINDOW &&
+                      !(object == OBJID_CLIENT && event != EVENT_LOCATIONCHANGE) { return; }
+                  hwnd
+              };
+              if target == 0 || IN_CALLBACK.swap(true, Ordering::Acquire) { return; }
+              move_toast(target);
               IN_CALLBACK.store(false, Ordering::Release);
           }
           
@@ -233,11 +258,13 @@ jobs:
                       return;
                   }
           
-                  // Subscribe separately to five window events. No periodic timer.
-                  // OUTOFCONTEXT keeps the callback in this EXE, without injection.
-                  let events = [EVENT_CREATE, EVENT_SHOW, EVENT_LOCATIONCHANGE,
-                      EVENT_NAMECHANGE, EVENT_UNCLOAKED];
-                  let mut hooks: [Hook; 5] = [0; 5];
+                  // Listen to creation, hide/cloak, content/alert, show and movement.
+                  // Hidden hosts are pre-positioned without ever revealing them.
+                  // OUTOFCONTEXT keeps all hooks in this EXE; no polling or injection.
+                  let events = [EVENT_CREATE, EVENT_SHOW, EVENT_HIDE, EVENT_LOCATIONCHANGE,
+                      EVENT_NAMECHANGE, EVENT_CLOAKED, EVENT_UNCLOAKED,
+                      EVENT_LIVEREGIONCHANGED, EVENT_SYSTEM_ALERT];
+                  let mut hooks: [Hook; 9] = [0; 9];
                   for (index, event) in events.into_iter().enumerate() {
                       hooks[index] = SetWinEventHook(event, event, 0, Some(event_callback),
                           0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -251,9 +278,12 @@ jobs:
                       }
                   }
           
-                  // One initial lookup handles a toast already open at launch.
+                  // Prime the existing host once at launch, even while hidden.
                   let existing = FindWindowW(wide(TOAST_CLASS).as_ptr(), wide(TOAST_TITLE).as_ptr());
-                  move_toast(existing);
+                  if existing != 0 && !IN_CALLBACK.swap(true, Ordering::Acquire) {
+                      move_toast(existing);
+                      IN_CALLBACK.store(false, Ordering::Release);
+                  }
           
                   // GetMessageW blocks when idle. This loop does not poll.
                   let mut msg: Msg = zeroed();
@@ -276,21 +306,25 @@ jobs:
               }
               #[test]
               fn positions_on_work_area() {
-                  assert_eq!(top_right(rect(0, 0, 1920, 1040), rect(1500, 900, 1900, 1020)),
+                  assert_eq!(top_right(rect(0, 0, 1920, 1040), rect(1500, 900, 1900, 1020), -54),
+                      Some((1520, -54)));
+                  assert_eq!(top_right(rect(0, 0, 1920, 1040), rect(1500, 900, 1900, 1020), 0),
                       Some((1520, 0)));
               }
               #[test]
               fn supports_negative_monitor_coordinates_and_top_taskbar() {
-                  assert_eq!(top_right(rect(-1920, 40, 0, 1080), rect(-520, 900, -120, 1020)),
-                      Some((-400, 40)));
+                  assert_eq!(top_right(rect(-1920, 40, 0, 1080), rect(-520, 900, -120, 1020), -54),
+                      Some((-400, -14)));
               }
               #[test]
               fn rejects_invalid_geometry() {
-                  assert_eq!(top_right(rect(0, 0, 1920, 1080), rect(1, 0, 1, 1)), None);
-                  assert_eq!(top_right(rect(0, 0, 100, 100), rect(0, 0, 200, 20)), None);
+                  assert_eq!(top_right(rect(0, 0, 1920, 1080), rect(1, 0, 1, 1), -54), None);
+                  assert_eq!(top_right(rect(0, 0, 100, 100), rect(0, 0, 200, 20), -54), None);
               }
           }
-          '@ | Set-Content -LiteralPath src/main.rs -Encoding utf8
+          '@
+          $source = $source.Replace('const TOP_OFFSET: i32 = -54;', "const TOP_OFFSET: i32 = $offset;")
+          $source | Set-Content -LiteralPath src/main.rs -Encoding utf8
 
       - name: Compile and run geometry tests
         run: |
@@ -321,7 +355,7 @@ jobs:
       - name: Upload portable EXE
         uses: actions/upload-artifact@v4
         with:
-          name: ToastTopRight-Windows-x64
+          name: ToastTopRight-v2-Windows-x64
           path: dist/ToastTopRight.exe
           if-no-files-found: error
           compression-level: 9
