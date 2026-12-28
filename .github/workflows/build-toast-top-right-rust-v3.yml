@@ -1,0 +1,604 @@
+# Standalone workflow. Put this file in .github/workflows/ in a GitHub repository.
+# It generates the Rust source on the runner and builds an unsigned native x64 EXE.
+name: Build ToastTopRight V3 Rounded (Rust)
+
+on:
+  workflow_dispatch:
+    inputs:
+      top_offset:
+        description: 'Vertical offset (physical pixels; negative moves toast up)'
+        required: false
+        type: number
+        default: -54
+      corner_radius:
+        description: 'Corner radius in physical pixels (0 disables rounding)'
+        required: false
+        type: number
+        default: 12
+      card_insets:
+        description: 'Visible-card insets, left,top,right,bottom (physical pixels)'
+        required: false
+        type: string
+        default: '16,70,16,16'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Set up Rust x64 MSVC
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Rust setup failed' }
+          rustc +stable --version
+          if ($LASTEXITCODE -ne 0) { throw 'Rust compiler unavailable' }
+
+      - name: Generate dependency-free Rust source
+        env:
+          TOAST_TOP_OFFSET: ${{ inputs.top_offset }}
+          TOAST_CORNER_RADIUS: ${{ inputs.corner_radius }}
+          TOAST_CARD_INSETS: ${{ inputs.card_insets }}
+        run: |
+          New-Item -ItemType Directory -Force -Path src, dist | Out-Null
+          $offset = -54
+          if ($env:TOAST_TOP_OFFSET) {
+              if (-not [int]::TryParse($env:TOAST_TOP_OFFSET, [ref]$offset)) {
+                  throw 'Top offset must be an integer'
+              }
+          }
+          if ($offset -lt -100 -or $offset -gt 100) { throw 'Top offset must be between -100 and 100' }
+          $radius = 12
+          if ($env:TOAST_CORNER_RADIUS) {
+              if (-not [int]::TryParse($env:TOAST_CORNER_RADIUS, [ref]$radius)) { throw 'Corner radius must be an integer' }
+          }
+          if ($radius -lt 0 -or $radius -gt 32) { throw 'Corner radius must be between 0 and 32' }
+          $insetsText = '16,70,16,16'
+          if ($env:TOAST_CARD_INSETS) { $insetsText = $env:TOAST_CARD_INSETS }
+          if ($insetsText -notmatch '^\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*$') {
+              throw 'Card insets must be four nonnegative integers: left,top,right,bottom'
+          }
+          [int[]]$insets = $insetsText.Split(',') | ForEach-Object { [int]$_.Trim() }
+          if (@($insets | Where-Object { $_ -gt 200 }).Count -ne 0) { throw 'Each inset must be between 0 and 200' }
+          $source = @'
+          #![cfg_attr(not(test), windows_subsystem = "windows")]
+          
+          // ToastTopRight: moves only the native English Windows toast host.
+          // Windows 10 21H2 target; no polling, DLL injection, services, or crates.
+          // v2: position the host before visibility when possible; correct it immediately on show.
+          // v3: conservatively round the visible card only, without a custom renderer or replies.
+          use std::cell::RefCell;
+          use std::ffi::c_void;
+          use std::mem::{size_of, zeroed};
+          use std::ptr::null;
+          use std::sync::atomic::{AtomicBool, Ordering};
+          
+          type Hwnd = isize;
+          type Handle = isize;
+          type Hook = isize;
+          type WinEventProc = unsafe extern "system" fn(Hook, u32, Hwnd, i32, i32, u32, u32);
+          
+          #[repr(C)]
+          #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+          struct Rect {
+              left: i32,
+              top: i32,
+              right: i32,
+              bottom: i32,
+          }
+          
+          #[repr(C)]
+          struct MonitorInfo {
+              size: u32,
+              monitor: Rect,
+              work: Rect,
+              flags: u32,
+          }
+          
+          #[repr(C)]
+          struct Point {
+              x: i32,
+              y: i32,
+          }
+          
+          #[repr(C)]
+          struct Msg {
+              hwnd: Hwnd,
+              message: u32,
+              wparam: usize,
+              lparam: isize,
+              time: u32,
+              point: Point,
+              private: u32,
+          }
+          
+          #[link(name = "user32")]
+          extern "system" {
+              fn SetWinEventHook(min: u32, max: u32, module: Handle,
+                  callback: Option<WinEventProc>, process: u32, thread: u32,
+                  flags: u32) -> Hook;
+              fn UnhookWinEvent(hook: Hook) -> i32;
+              fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+              fn TranslateMessage(msg: *const Msg) -> i32;
+              fn DispatchMessageW(msg: *const Msg) -> isize;
+              fn GetClassNameW(hwnd: Hwnd, buffer: *mut u16, len: i32) -> i32;
+              fn GetWindowTextW(hwnd: Hwnd, buffer: *mut u16, len: i32) -> i32;
+              fn FindWindowW(class: *const u16, title: *const u16) -> Hwnd;
+              fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd;
+              fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+              fn IsWindowVisible(hwnd: Hwnd) -> i32;
+              fn GetWindowRgn(hwnd: Hwnd, region: Handle) -> i32;
+              fn SetWindowRgn(hwnd: Hwnd, region: Handle, redraw: i32) -> i32;
+              fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Handle;
+              fn GetMonitorInfoW(monitor: Handle, info: *mut MonitorInfo) -> i32;
+              fn SetWindowPos(hwnd: Hwnd, insert_after: Hwnd, x: i32, y: i32,
+                  cx: i32, cy: i32, flags: u32) -> i32;
+              fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+              fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16,
+                  flags: u32) -> i32;
+          }
+          
+          #[link(name = "gdi32")]
+          extern "system" {
+              fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> Handle;
+              fn CreateRoundRectRgn(left: i32, top: i32, right: i32, bottom: i32,
+                  ellipse_width: i32, ellipse_height: i32) -> Handle;
+              fn CombineRgn(dest: Handle, src1: Handle, src2: Handle, mode: i32) -> i32;
+              fn EqualRgn(first: Handle, second: Handle) -> i32;
+              fn DeleteObject(object: Handle) -> i32;
+              #[cfg(test)]
+              fn PtInRegion(region: Handle, x: i32, y: i32) -> i32;
+          }
+          
+          #[link(name = "dwmapi")]
+          extern "system" {
+              fn DwmGetWindowAttribute(hwnd: Hwnd, attribute: u32, value: *mut c_void,
+                  size: u32) -> i32;
+          }
+          
+          #[link(name = "kernel32")]
+          extern "system" {
+              fn CreateMutexW(attributes: *const c_void, owner: i32,
+                  name: *const u16) -> Handle;
+              fn CloseHandle(handle: Handle) -> i32;
+              fn GetLastError() -> u32;
+          }
+          
+          const TOAST_CLASS: &str = "Windows.UI.Core.CoreWindow";
+          const TOAST_TITLE: &str = "New notification";
+          const INSTANCE: &str = "Local\\ToastTopRight.Rust.1";
+          const ERROR_ALREADY_EXISTS: u32 = 183;
+          const EVENT_SYSTEM_ALERT: u32 = 0x0002;
+          const EVENT_CREATE: u32 = 0x8000;
+          const EVENT_SHOW: u32 = 0x8002;
+          const EVENT_HIDE: u32 = 0x8003;
+          const EVENT_LOCATIONCHANGE: u32 = 0x800B;
+          const EVENT_NAMECHANGE: u32 = 0x800C;
+          const EVENT_CLOAKED: u32 = 0x8017;
+          const EVENT_UNCLOAKED: u32 = 0x8018;
+          const EVENT_LIVEREGIONCHANGED: u32 = 0x8019;
+          const OBJID_WINDOW: i32 = 0;
+          const OBJID_CLIENT: i32 = -4;
+          const WINEVENT_OUTOFCONTEXT: u32 = 0;
+          const WINEVENT_SKIPOWNPROCESS: u32 = 2;
+          const GA_ROOT: u32 = 2;
+          const MONITOR_DEFAULTTONEAREST: u32 = 2;
+          const SWP_NOSIZE: u32 = 0x0001;
+          const SWP_NOZORDER: u32 = 0x0004;
+          const SWP_NOACTIVATE: u32 = 0x0010;
+          const SWP_NOOWNERZORDER: u32 = 0x0200;
+          const SWP_NOSENDCHANGING: u32 = 0x0400;
+          const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+          // Offsets from the monitor work area, in physical pixels.
+          // The toast host has invisible top padding. On the supplied 1920x1080
+          // recording it was about 70 px; -54 should leave a ~16 px visible gap.
+          // The workflow's top_offset input can independently fine-tune this.
+          const TOP_OFFSET: i32 = -54;
+          const RIGHT_OFFSET: i32 = 0;
+          // Experimental calibration from the user's 1920x1080 recording.
+          // These are physical pixels relative to the native host, not the screen.
+          const CORNER_RADIUS: i32 = 12;
+          const CARD_INSETS: [i32; 4] = [16, 70, 16, 16];
+          const RGN_DIFF: i32 = 4;
+          const DWMWA_CLOAKED: u32 = 14;
+          
+          static IN_CALLBACK: AtomicBool = AtomicBool::new(false);
+          
+          // Retain at most one small region copy for the active toast host.
+          // There are no new background threads, timers, or services.
+          thread_local! {
+              static ACTIVE_STYLE: RefCell<Option<AppliedStyle>> = const { RefCell::new(None) };
+          }
+          
+          #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+          struct MaskGeometry { width: i32, height: i32, card: Rect, radius: i32 }
+          
+          struct Region(Handle);
+          impl Region {
+              fn from_handle(handle: Handle) -> Option<Self> {
+                  if handle == 0 { None } else { Some(Self(handle)) }
+              }
+              unsafe fn rect(r: Rect) -> Option<Self> {
+                  Self::from_handle(CreateRectRgn(r.left, r.top, r.right, r.bottom))
+              }
+              unsafe fn empty() -> Option<Self> {
+                  Self::from_handle(CreateRectRgn(0, 0, 0, 0))
+              }
+              fn into_system(self) {
+                  // SetWindowRgn succeeded: Windows now owns this exact handle.
+                  std::mem::forget(self);
+              }
+          }
+          impl Drop for Region {
+              fn drop(&mut self) { unsafe { DeleteObject(self.0); } }
+          }
+          struct AppliedStyle { hwnd: Hwnd, geometry: MaskGeometry, mask: Region }
+          
+          fn wide(s: &str) -> Vec<u16> {
+              s.encode_utf16().chain(Some(0)).collect()
+          }
+          
+          fn matches_text(buffer: &[u16], count: i32, expected: &str) -> bool {
+              count > 0 && (count as usize) < buffer.len()
+                  && buffer[..count as usize].iter().copied().eq(expected.encode_utf16())
+          }
+          
+          fn top_right(work: Rect, window: Rect, top_offset: i32) -> Option<(i32, i32)> {
+              let width = window.right.checked_sub(window.left)?;
+              let height = window.bottom.checked_sub(window.top)?;
+              if width <= 0 || height <= 0 || work.right <= work.left || work.bottom <= work.top {
+                  return None;
+              }
+              if width > work.right.checked_sub(work.left)? || height > work.bottom.checked_sub(work.top)? {
+                  return None;
+              }
+              let x = work.right.checked_sub(width)?.checked_sub(RIGHT_OFFSET)?
+                  .max(work.left);
+              let y = work.top.checked_add(top_offset)?;
+              Some((x, y))
+          }
+          
+          fn mask_geometry(rect: Rect, insets: [i32; 4], radius: i32) -> Option<MaskGeometry> {
+              if radius <= 0 || radius > 32 || insets.iter().any(|&v| v < 0 || v > 200) {
+                  return None;
+              }
+              let width = rect.right.checked_sub(rect.left)?;
+              let height = rect.bottom.checked_sub(rect.top)?;
+              let card = Rect {
+                  left: insets[0], top: insets[1],
+                  right: width.checked_sub(insets[2])?,
+                  bottom: height.checked_sub(insets[3])?,
+              };
+              // Fail closed for implausible/transient/too-small host geometry.
+              let card_width = card.right.checked_sub(card.left)?;
+              let card_height = card.bottom.checked_sub(card.top)?;
+              if card_width < (2 * radius).max(100) || card_height < (2 * radius).max(40) {
+                  return None;
+              }
+              Some(MaskGeometry { width, height, card, radius })
+          }
+          
+          unsafe fn make_mask(g: MaskGeometry) -> Option<Region> {
+              // Remove ONLY four small corner wedges from the complete window region.
+              // Do not clip everything to a guessed inner rectangle: preserve the
+              // native host padding, outside controls, and the remainder of its surface.
+              let full = Region::rect(Rect { left: 0, top: 0, right: g.width, bottom: g.height })?;
+              let cut = Region::rect(g.card)?;
+              let r = g.card;
+              let ellipse = 2 * g.radius;
+              let rounded = Region::from_handle(CreateRoundRectRgn(
+                  r.left, r.top, r.right, r.bottom, ellipse, ellipse))?;
+              if CombineRgn(cut.0, cut.0, rounded.0, RGN_DIFF) == 0 { return None; }
+              if CombineRgn(full.0, full.0, cut.0, RGN_DIFF) == 0 { return None; }
+              Some(full)
+          }
+          
+          unsafe fn is_toast(hwnd: Hwnd) -> bool {
+              if hwnd == 0 { return false; }
+              // Match the native toast window precisely, not other CoreWindow hosts.
+              let mut name = [0u16; 128];
+              let len = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
+              if !matches_text(&name, len, TOAST_CLASS) { return false; }
+              let len = GetWindowTextW(hwnd, name.as_mut_ptr(), name.len() as i32);
+              if !matches_text(&name, len, TOAST_TITLE) { return false; }
+              GetAncestor(hwnd, GA_ROOT) == hwnd
+          }
+          
+          unsafe fn visible_toast(hwnd: Hwnd) -> bool {
+              if IsWindowVisible(hwnd) == 0 { return false; }
+              let mut cloaked: u32 = 0;
+              let hr = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED,
+                  (&mut cloaked as *mut u32).cast(), size_of::<u32>() as u32);
+              hr < 0 || cloaked == 0
+          }
+          
+          unsafe fn restore_tracked(style: &AppliedStyle) -> bool {
+              // Never reset a different/native region or a destroyed/reused HWND.
+              if !is_toast(style.hwnd) { return true; }
+              let Some(current) = Region::empty() else { return false; };
+              if GetWindowRgn(style.hwnd, current.0) > 0 &&
+                  EqualRgn(current.0, style.mask.0) != 0 {
+                  return SetWindowRgn(style.hwnd, 0, IsWindowVisible(style.hwnd)) != 0;
+              }
+              true
+          }
+          
+          unsafe fn update_rounding(hwnd: Hwnd, event: u32, rect: Rect) {
+              if CORNER_RADIUS == 0 { return; }
+              ACTIVE_STYLE.with(|slot| {
+                  let mut active = slot.borrow_mut();
+                  if let Some(previous) = active.as_ref() {
+                      if previous.hwnd != hwnd {
+                          if !restore_tracked(previous) { return; }
+                          *active = None;
+                      }
+                  }
+                  if event == EVENT_HIDE || event == EVENT_CLOAKED || !visible_toast(hwnd) {
+                      // Clear our mask on dismissal, so it doesn't persist on the hidden host.
+                      if let Some(previous) = active.as_ref() {
+                          if restore_tracked(previous) { *active = None; }
+                      }
+                      return;
+                  }
+                  let geometry = mask_geometry(rect, CARD_INSETS, CORNER_RADIUS);
+                  let Some(g) = geometry else {
+                      if let Some(previous) = active.as_ref() {
+                          if restore_tracked(previous) { *active = None; }
+                      }
+                      return;
+                  };
+                  let Some(current) = Region::empty() else { return; };
+                  let current_type = GetWindowRgn(hwnd, current.0);
+                  let own_current = active.as_ref().map_or(false, |p|
+                      p.hwnd == hwnd && current_type > 0 &&
+                      EqualRgn(current.0, p.mask.0) != 0);
+                  if own_current && active.as_ref().map_or(false, |p| p.geometry == g) {
+                      return; // Same region: don't redraw or create an event feedback loop.
+                  }
+                  let Some(desired) = make_mask(g) else { return; };
+                  if current_type > 0 && !own_current {
+                      if EqualRgn(current.0, desired.0) != 0 {
+                          // Adopt an identical mask left by this build after a forced exit.
+                          *active = Some(AppliedStyle { hwnd, geometry: g, mask: desired });
+                      } else {
+                          // Native shell/another tool owns this region: do not overwrite it.
+                          *active = None;
+                      }
+                      return;
+                  }
+                  // Retain a separate region copy; the actual applied HRGN belongs to Windows.
+                  let Some(to_apply) = make_mask(g) else { return; };
+                  if SetWindowRgn(hwnd, to_apply.0, 1) != 0 {
+                      to_apply.into_system();
+                      *active = Some(AppliedStyle { hwnd, geometry: g, mask: desired });
+                  }
+              });
+          }
+          
+          unsafe fn reset_style() {
+              // Recovery after a forced Task Manager exit: only reset our exact mask.
+              let hwnd = FindWindowW(wide(TOAST_CLASS).as_ptr(), wide(TOAST_TITLE).as_ptr());
+              if !is_toast(hwnd) { return; }
+              let mut rect: Rect = zeroed();
+              if GetWindowRect(hwnd, &mut rect) == 0 { return; }
+              let Some(g) = mask_geometry(rect, CARD_INSETS, CORNER_RADIUS) else { return; };
+              let Some(expected) = make_mask(g) else { return; };
+              let Some(current) = Region::empty() else { return; };
+              if GetWindowRgn(hwnd, current.0) > 0 &&
+                  EqualRgn(current.0, expected.0) != 0 {
+                  SetWindowRgn(hwnd, 0, IsWindowVisible(hwnd));
+              }
+          }
+          
+          unsafe fn move_toast(hwnd: Hwnd, event: u32) {
+              if !is_toast(hwnd) { return; }
+          
+              // Pre-position the toast host even while hidden or cloaked. This gives
+              // the shell a chance to start its animation at the top instead of the
+              // bottom. No visibility flags are ever sent, so this cannot show it.
+          
+              let mut rect: Rect = zeroed();
+              if GetWindowRect(hwnd, &mut rect) == 0 { return; }
+              let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+              if monitor == 0 { return; }
+              let mut info: MonitorInfo = zeroed();
+              info.size = size_of::<MonitorInfo>() as u32;
+              if GetMonitorInfoW(monitor, &mut info) == 0 { return; }
+              let Some((x, y)) = top_right(info.work, rect, TOP_OFFSET) else { return; };
+          
+              // Preserve the V2 synchronous move and pre-positioning behavior.
+              if rect.left != x || rect.top != y {
+                  SetWindowPos(hwnd, 0, x, y, 0, 0,
+                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                      SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
+              }
+              // Styling is independent of movement. Re-read geometry after moving.
+              let mut current_rect: Rect = zeroed();
+              if GetWindowRect(hwnd, &mut current_rect) != 0 {
+                  update_rounding(hwnd, event, current_rect);
+              }
+          }
+          
+          unsafe extern "system" fn event_callback(
+              _hook: Hook, event: u32, hwnd: Hwnd, object: i32, child: i32,
+              _thread: u32, _time: u32,
+          ) {
+              // Window lifecycle events can reach us before a toast is visible.
+              // A live-region notification content change may originate from a child;
+              // in that case resolve the top-level host and match its exact identity.
+              let target = if event == EVENT_LIVEREGIONCHANGED || event == EVENT_SYSTEM_ALERT {
+                  if hwnd == 0 {
+                      if event != EVENT_SYSTEM_ALERT { return; }
+                      FindWindowW(wide(TOAST_CLASS).as_ptr(), wide(TOAST_TITLE).as_ptr())
+                  } else {
+                      GetAncestor(hwnd, GA_ROOT)
+                  }
+              } else {
+                  if hwnd == 0 || child != 0 { return; }
+                  if object != OBJID_WINDOW &&
+                      !(object == OBJID_CLIENT && event != EVENT_LOCATIONCHANGE) { return; }
+                  hwnd
+              };
+              if target == 0 || IN_CALLBACK.swap(true, Ordering::Acquire) { return; }
+              move_toast(target, event);
+              IN_CALLBACK.store(false, Ordering::Release);
+          }
+          
+          unsafe fn show_error(message: &str) {
+              MessageBoxW(0, wide(message).as_ptr(), wide("ToastTopRight").as_ptr(), 0x10);
+          }
+          
+          fn main() {
+              unsafe {
+                  // No elevation is requested. Coordinates use the monitor's DPI.
+                  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                  let instance = CreateMutexW(null(), 0, wide(INSTANCE).as_ptr());
+                  let mutex_error = GetLastError();
+                  if instance == 0 {
+                      show_error("Could not start the notification utility.");
+                      return;
+                  }
+                  if mutex_error == ERROR_ALREADY_EXISTS {
+                      CloseHandle(instance);
+                      return;
+                  }
+          
+                  if std::env::args_os().skip(1).any(|arg| arg == "--reset-style") {
+                      reset_style();
+                      CloseHandle(instance);
+                      return;
+                  }
+          
+                  // Listen to creation, hide/cloak, content/alert, show and movement.
+                  // Hidden hosts are pre-positioned without ever revealing them.
+                  // OUTOFCONTEXT keeps all hooks in this EXE; no polling or injection.
+                  let events = [EVENT_CREATE, EVENT_SHOW, EVENT_HIDE, EVENT_LOCATIONCHANGE,
+                      EVENT_NAMECHANGE, EVENT_CLOAKED, EVENT_UNCLOAKED,
+                      EVENT_LIVEREGIONCHANGED, EVENT_SYSTEM_ALERT];
+                  let mut hooks: [Hook; 9] = [0; 9];
+                  for (index, event) in events.into_iter().enumerate() {
+                      hooks[index] = SetWinEventHook(event, event, 0, Some(event_callback),
+                          0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                      if hooks[index] == 0 {
+                          for hook in hooks.into_iter().filter(|&h| h != 0) {
+                              UnhookWinEvent(hook);
+                          }
+                          CloseHandle(instance);
+                          show_error("Could not register the Windows notification event hooks.");
+                          return;
+                      }
+                  }
+          
+                  // Prime the existing host once at launch, even while hidden.
+                  let existing = FindWindowW(wide(TOAST_CLASS).as_ptr(), wide(TOAST_TITLE).as_ptr());
+                  if existing != 0 && !IN_CALLBACK.swap(true, Ordering::Acquire) {
+                      move_toast(existing, EVENT_CREATE);
+                      IN_CALLBACK.store(false, Ordering::Release);
+                  }
+          
+                  // GetMessageW blocks when idle. This loop does not poll.
+                  let mut msg: Msg = zeroed();
+                  loop {
+                      let status = GetMessageW(&mut msg, 0, 0, 0);
+                      if status <= 0 { break; }
+                      TranslateMessage(&msg);
+                      DispatchMessageW(&msg);
+                  }
+                  for hook in hooks { UnhookWinEvent(hook); }
+                  IN_CALLBACK.store(true, Ordering::Release);
+                  ACTIVE_STYLE.with(|slot| {
+                      if let Some(style) = slot.borrow_mut().take() { restore_tracked(&style); }
+                  });
+                  CloseHandle(instance);
+              }
+          }
+          
+          #[cfg(test)]
+          mod tests {
+              use super::*;
+              fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+                  Rect { left, top, right, bottom }
+              }
+              #[test]
+              fn positions_on_work_area() {
+                  assert_eq!(top_right(rect(0, 0, 1920, 1040), rect(1500, 900, 1900, 1020), -54),
+                      Some((1520, -54)));
+                  assert_eq!(top_right(rect(0, 0, 1920, 1040), rect(1500, 900, 1900, 1020), 0),
+                      Some((1520, 0)));
+              }
+              #[test]
+              fn supports_negative_monitor_coordinates_and_top_taskbar() {
+                  assert_eq!(top_right(rect(-1920, 40, 0, 1080), rect(-520, 900, -120, 1020), -54),
+                      Some((-400, -14)));
+              }
+              #[test]
+              fn calibrated_mask_removes_only_corner_pixels() {
+                  use super::*;
+                  let g = mask_geometry(rect(0, 0, 396, 198), [16, 70, 16, 16], 12).unwrap();
+                  unsafe {
+                      let mask = make_mask(g).expect("GDI mask");
+                      assert_eq!(PtInRegion(mask.0, 16, 70), 0);
+                      assert_eq!(PtInRegion(mask.0, 379, 70), 0);
+                      assert_eq!(PtInRegion(mask.0, 16, 181), 0);
+                      assert_eq!(PtInRegion(mask.0, 379, 181), 0);
+                      assert_ne!(PtInRegion(mask.0, 200, 110), 0);
+                      assert_ne!(PtInRegion(mask.0, 0, 0), 0);
+                  }
+              }
+              #[test]
+              fn invalid_or_disabled_radius_skips_mask() {
+                  assert!(mask_geometry(rect(0,0,396,198), [16,70,16,16], 0).is_none());
+                  assert!(mask_geometry(rect(0,0,396,90), [16,70,16,16], 12).is_none());
+              }
+              #[test]
+              fn rejects_invalid_geometry() {
+                  assert_eq!(top_right(rect(0, 0, 1920, 1080), rect(1, 0, 1, 1), -54), None);
+                  assert_eq!(top_right(rect(0, 0, 100, 100), rect(0, 0, 200, 20), -54), None);
+              }
+          }
+          '@
+          $source = $source.Replace('const TOP_OFFSET: i32 = -54;', "const TOP_OFFSET: i32 = $offset;")
+          $source = $source.Replace('const CORNER_RADIUS: i32 = 12;', "const CORNER_RADIUS: i32 = $radius;")
+          $source = $source.Replace('const CARD_INSETS: [i32; 4] = [16, 70, 16, 16];', "const CARD_INSETS: [i32; 4] = [$($insets -join ', ')];")
+          $source | Set-Content -LiteralPath src/main.rs -Encoding utf8
+
+      - name: Compile and run geometry and GDI region tests
+        run: |
+          rustc +stable --edition=2021 --target x86_64-pc-windows-msvc --test src/main.rs -o geometry-tests.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Test compilation failed' }
+          & .\geometry-tests.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+
+      - name: Compile optimized portable EXE
+        run: |
+          rustc +stable --edition=2021 --target x86_64-pc-windows-msvc -C opt-level=z -C lto=fat -C codegen-units=1 -C panic=abort -C debuginfo=0 -C strip=symbols -C target-feature=+crt-static src/main.rs -o dist/ToastTopRight.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Release compilation failed' }
+
+      - name: Verify Windows x64 executable and report size
+        run: |
+          $file = Get-Item -LiteralPath dist/ToastTopRight.exe
+          $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ($bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a -or
+              [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+              [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664 -or
+              [BitConverter]::ToUInt16($bytes, $pe + 24 + 68) -ne 2) {
+              throw 'Expected a native x64 Windows GUI executable'
+          }
+          Write-Host ("EXE size: {0:N0} bytes" -f $file.Length)
+          Get-FileHash -Algorithm SHA256 $file.FullName | Format-List
+
+      - name: Upload portable EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: ToastTopRight-v3-Rounded-Windows-x64
+          path: dist/ToastTopRight.exe
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 30
